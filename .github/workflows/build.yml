@@ -1,0 +1,32 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet publish Project365.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
+      - run: choco install innosetup --version=6.4.3 -y --allow-downgrade
+      - run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          Copy-Item out\PROJECT_365.exe release\
+          Compress-Archive -Path out\* -DestinationPath release\PROJECT_365_Windows_Release.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PROJECT_365
+          path: release/
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem release).FullName
+          gh release view v1.0.0 *> $null
+          if ($LASTEXITCODE -eq 0) { gh release upload v1.0.0 $files --clobber }
+          else { gh release create v1.0.0 $files --title "PROJECT 365 1.0.0" --notes "First release. Run PROJECT_365_Setup.exe to install." }
