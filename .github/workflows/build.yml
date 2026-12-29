@@ -14,9 +14,11 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet publish Project365.csproj -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o out
-      - run: choco install innosetup --version=6.4.3 -y --allow-downgrade
+      - run: choco install innosetup -y
       - run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          & $iscc.FullName installer.iss
+          if ($LASTEXITCODE -ne 0) { exit 1 }
           Copy-Item out\PROJECT_365.exe release\
           Compress-Archive -Path out\* -DestinationPath release\PROJECT_365_Windows_Release.zip
       - uses: actions/upload-artifact@v4
