@@ -91,6 +91,60 @@ static class Plan
 static class Sound
 {
     static SoundPlayer player;
+    // Plays a bundled WAV at the chosen volume, or the generated notes if it is missing or unreadable.
+    public static void Cue(Data d, string name, params (double f, double to, double s)[] notes)
+    {
+        if (d.Mute) return;
+        try
+        {
+            using var src = typeof(Sound).Assembly.GetManifestResourceStream(name + ".wav");
+            if (src != null)
+            {
+                var r = new BinaryReader(src);
+                r.ReadBytes(12);
+                int format = 0, channels = 0, rate = 0, bits = 0;
+                while (src.Position + 8 <= src.Length)
+                {
+                    var id = new string(r.ReadChars(4));
+                    int size = r.ReadInt32();
+                    if (id == "data")
+                    {
+                        var raw = r.ReadBytes(size);
+                        int step = bits / 8;
+                        if (format == 3 && bits != 32 || step < 2 || step > 4) break;
+                        var pcm = new MemoryStream();
+                        var w = new BinaryWriter(pcm);
+                        int length = raw.Length / step * 2;
+                        w.Write("RIFF"u8); w.Write(36 + length); w.Write("WAVEfmt "u8);
+                        w.Write(16); w.Write((short)1); w.Write((short)channels); w.Write(rate); w.Write(rate * channels * 2);
+                        w.Write((short)(channels * 2)); w.Write((short)16); w.Write("data"u8); w.Write(length);
+                        for (int i = 0; i + step <= raw.Length; i += step)
+                        {
+                            double v = format == 3 ? Math.Clamp(BitConverter.ToSingle(raw, i), -1f, 1f) * 32767 : BitConverter.ToInt16(raw, i + step - 2);
+                            w.Write((short)(v * d.Volume));
+                        }
+                        pcm.Position = 0;
+                        player?.Stop();
+                        player = new SoundPlayer(pcm);
+                        player.Play();
+                        return;
+                    }
+                    var chunk = r.ReadBytes(size + (size & 1));
+                    if (id == "fmt ")
+                    {
+                        format = BitConverter.ToUInt16(chunk, 0);
+                        channels = BitConverter.ToUInt16(chunk, 2);
+                        rate = BitConverter.ToInt32(chunk, 4);
+                        bits = BitConverter.ToUInt16(chunk, 14);
+                        if (format == 0xFFFE) format = BitConverter.ToUInt16(chunk, 24);
+                    }
+                }
+            }
+        }
+        catch { }
+        Play(d, notes);
+    }
+
     // Each note: start frequency, end frequency, seconds.
     public static void Play(Data d, params (double f, double to, double s)[] notes)
     {
@@ -225,7 +279,7 @@ public class MainWindow : Window
             b.HorizontalContentAlignment = HorizontalAlignment.Left; b.Margin = new Thickness(0, 10, 0, 0); b.Padding = new Thickness(16);
             side.Children.Add(b);
         }
-        side.Children.Add(Card(Col(T("THE 365-DAY COMMITMENT", 12, null, true), T("Calves. Legs. Forearms. Arms. Abs. Chest. Consistent work, measured honestly.", 12, Muted), T("WINDOWS DESKTOP · V1.1.0", 10, Muted)), pad: 14));
+        side.Children.Add(Card(Col(T("THE 365-DAY COMMITMENT", 12, null, true), T("Calves. Legs. Forearms. Arms. Abs. Chest. Consistent work, measured honestly.", 12, Muted), T("WINDOWS DESKTOP · V1.2.0", 10, Muted)), pad: 14));
         shell.Children.Add(new Border { Child = side, BorderBrush = Line, BorderThickness = new Thickness(0, 0, 1, 0) });
 
         var (head, eyebrow, hero, sub) = view switch
@@ -333,7 +387,7 @@ public class MainWindow : Window
         volume.ValueChanged += (_, e) => { data.Volume = e.NewValue; Save(); };
         var prefs = Col(T("Workout preferences", 17, null, true),
             Setting("Timed routine", "Each movement advances automatically.", T("AUTOMATIC", 12, Muted)),
-            Setting("Sound effects", "Countdowns, starts, transitions and completion.", volume, Btn("Test sound", () => Sound.Play(data, (523, 523, .15), (784, 784, .4))), Switch(!data.Mute, () => data.Mute = !data.Mute)),
+            Setting("Sound effects", "Countdowns, starts, transitions and completion.", volume, Btn("Test sound", () => Sound.Cue(data, "start", (523, 523, .15), (784, 784, .4))), Switch(!data.Mute, () => data.Mute = !data.Mute)),
             Setting("Reduced motion", "Use fewer interface animations.", Switch(data.ReducedMotion, () => data.ReducedMotion = !data.ReducedMotion)),
             Setting("Fullscreen", "F11, Alt+Enter or Ctrl+Shift+F.", Btn("Toggle", Toggle)));
         var backup = Col(T("Data & backup", 17, null, true),
@@ -395,8 +449,8 @@ public class MainWindow : Window
         kind.Text = s.Type.ToUpper(); title.Text = s.Name; how.Text = s.How; block.Text = "TIMED BLOCK " + Time(s.Seconds);
         next.Text = "UP NEXT\n" + (steps.Skip(index + 1).FirstOrDefault(x => x.Type != "Rest")?.Name ?? "Finish");
         watch.Restart();
-        if (s.Type == "Rest") Sound.Play(data, (660, 660, .15), (880, 880, .25), (300, 900, .35));
-        else Sound.Play(data, (523, 523, .12), (784, 784, .35));
+        if (s.Type == "Rest") Sound.Cue(data, "finish", (660, 660, .15), (880, 880, .25));
+        else Sound.Cue(data, "start", (523, 523, .12), (784, 784, .35));
         Tick();
     }
     void Tick()
@@ -409,7 +463,7 @@ public class MainWindow : Window
         double done = steps.Take(index).Sum(x => x.Seconds) + elapsed;
         bar.Value = done;
         left_.Text = "TIME LEFT " + Time((int)Math.Ceiling(bar.Maximum - done));
-        if (left != lastSecond && left <= 3) Sound.Play(data, (420, 300, .08));
+        if (left != lastSecond && left <= 3) Sound.Cue(data, "tick", (420, 300, .08));
         lastSecond = left;
         if (!halfway && s.Type != "Rest" && elapsed >= s.Seconds / 2.0) { halfway = true; Sound.Play(data, (1175, 1175, .3)); }
     }
@@ -423,7 +477,7 @@ public class MainWindow : Window
     {
         data.History.Add(new Entry { When = DateTime.Now, Day = selected, Workout = selected.DayOfWeek + " workout", Seconds = steps.Sum(s => s.Seconds), Moves = Plan.Week[selected.DayOfWeek].Select(x => x.Name).ToList() });
         Stop(); Save(); Render();
-        Sound.Play(data, (523, 523, .15), (659, 659, .15), (784, 784, .15), (1047, 1047, .6));
+        Sound.Cue(data, "complete", (523, 523, .15), (659, 659, .15), (784, 784, .15), (1047, 1047, .6));
         MessageBox.Show("Workout complete. Saved to your history.", Title);
     }
     static string Time(int s) => $"{s / 60:00}:{s % 60:00}";
