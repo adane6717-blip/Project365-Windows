@@ -7,6 +7,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
+using System.Windows.Markup;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -14,12 +17,21 @@ using Microsoft.Win32;
 namespace Project365;
 
 public record Exercise(string Name, string Type, int Seconds, string How);
-public record Entry(DateTime When, string Workout, int Seconds);
+public class Entry
+{
+    public DateTime When { get; set; }
+    public DateTime Day { get; set; }
+    public string Workout { get; set; }
+    public int Seconds { get; set; }
+    public List<string> Moves { get; set; }
+}
 public class Data
 {
     public List<Entry> History { get; set; } = new();
+    public Dictionary<string, string[]> Measurements { get; set; } = new();
     public double Volume { get; set; } = 0.6;
     public bool Mute { get; set; }
+    public bool ReducedMotion { get; set; }
 }
 
 static class Plan
@@ -49,8 +61,17 @@ static class Plan
         [DayOfWeek.Monday] = new[] { Squat, Lunge, StandCalf, Crunch, Plank },
         [DayOfWeek.Tuesday] = new[] { Push, Diamond, Biceps, Hammer, Grip },
         [DayOfWeek.Wednesday] = new[] { OneCalf, Wrist, RevWrist, Grip, Legs },
-        [DayOfWeek.Friday] = new[] { Split, Bridge, StandCalf, Legs, Crunch },
-        [DayOfWeek.Saturday] = new[] { Close, Push, Biceps, Hammer, Plank }
+        [DayOfWeek.Friday] = new[] { StandCalf, OneCalf, Lunge, Wrist, Crunch, Plank },
+        [DayOfWeek.Saturday] = new[] { Split, Bridge, Close, Push, Biceps, Plank }
+    };
+
+    public static string Focus(DayOfWeek d) => d switch
+    {
+        DayOfWeek.Monday => "LEGS · CALVES · CORE",
+        DayOfWeek.Tuesday => "CHEST · ARMS · GRIP",
+        DayOfWeek.Wednesday => "CALVES · FOREARMS · ABS",
+        DayOfWeek.Friday => "LEGS · FOREARMS · CORE",
+        _ => "LEGS · CHEST · ARMS"
     };
 
     public static List<Exercise> Build(DayOfWeek d)
@@ -104,200 +125,237 @@ static class Sound
 public class MainWindow : Window
 {
     [DllImport("kernel32.dll")] static extern uint SetThreadExecutionState(uint f);
-
     static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Project365");
     static readonly string FilePath = Path.Combine(Dir, "data.json");
-    static readonly Brush Accent = new SolidColorBrush(Color.FromRgb(255, 138, 61));
+    static readonly string[] Fields = { "WEIGHT (KG)", "WAIST (CM)", "CHEST (CM)", "ARM (CM)", "THIGH (CM)", "CALF (CM)" };
+
+    static Brush B(string hex) => (Brush)new BrushConverter().ConvertFromString(hex);
+    static readonly Brush Bg = B("#070D1A"), Panel = B("#0E1A2C"), Item = B("#142135"), Line = B("#203047"),
+        Green = B("#7FE36B"), Muted = B("#8EA0BA"), Ink = B("#EEF4FF"), Blue = B("#4DA3FF"), Clear = Brushes.Transparent;
 
     Data data = new();
-    readonly Grid page = new() { Width = 900, Height = 640 };
+    DateTime selected = new(2027, 1, 1), month = new(2027, 1, 1), measure = new(2027, 1, 1);
+    string view = "Calendar";
+    readonly Grid root = new(), shell = new();
+    Grid overlay;
     readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     readonly Stopwatch watch = new();
     List<Exercise> steps;
     int index, lastSecond;
     bool halfway, full;
-    string workout;
-    TextBlock title, kind, how, clock, next, total;
+    TextBlock title, kind, clock, next, left_, how, block;
     ProgressBar bar;
     WindowState oldState;
 
     public MainWindow()
     {
-        Title = "PROJECT 365";
-        Width = 1000; Height = 720;
-        Background = new SolidColorBrush(Color.FromRgb(16, 18, 24));
-        Content = new Viewbox { Child = page, Margin = new Thickness(12) };
+        Title = "PROJECT 365"; Width = 1280; Height = 760; Background = Bg;
+        FontFamily = new FontFamily("Segoe UI"); Content = root; root.Children.Add(shell);
+        shell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        shell.ColumnDefinitions.Add(new ColumnDefinition());
         Load();
         timer.Tick += (_, _) => Tick();
-        PreviewKeyDown += Keys_;
-        Closing += (_, e) =>
-        {
-            if (timer.IsEnabled || (steps != null && index < steps.Count))
-                e.Cancel = MessageBox.Show("Quit and discard this workout?", Title, MessageBoxButton.YesNo) == MessageBoxResult.No;
-        };
-        Home();
+        PreviewKeyDown += OnKey;
+        Closing += (_, e) => { if (steps != null) e.Cancel = !Ask("Quit and discard this workout?"); };
+        Render();
     }
 
+    // ---------- data ----------
     void Load()
     {
         if (!File.Exists(FilePath)) return;
         try { data = JsonSerializer.Deserialize<Data>(File.ReadAllText(FilePath)) ?? new(); }
-        catch
-        {
-            File.Copy(FilePath, FilePath + $".damaged-{DateTime.Now:yyyyMMddHHmmss}");
-            MessageBox.Show("Your data file could not be read. A copy was kept in " + Dir);
-        }
+        catch { File.Copy(FilePath, FilePath + $".damaged-{DateTime.Now:yyyyMMddHHmmss}"); MessageBox.Show("Data could not be read. A copy was kept in " + Dir); }
     }
-
     void Save()
     {
         Directory.CreateDirectory(Dir);
         File.WriteAllText(FilePath + ".tmp", JsonSerializer.Serialize(data));
         File.Move(FilePath + ".tmp", FilePath, true);
     }
+    bool Ask(string s) => MessageBox.Show(s, Title, MessageBoxButton.YesNo) == MessageBoxResult.Yes;
+    static DateTime DayOf(Entry h) => (h.Day == default ? h.When : h.Day).Date;
+    HashSet<DateTime> Done() => data.History.Select(DayOf).Where(d => d.Year == 2027).ToHashSet();
+    static bool Training(DateTime d) => Plan.Week.ContainsKey(d.DayOfWeek);
+    static IEnumerable<DateTime> Year() => Enumerable.Range(0, 365).Select(i => new DateTime(2027, 1, 1).AddDays(i));
 
-    static TextBlock Text(string s, double size, Brush color = null) => new()
+    // ---------- building blocks ----------
+    static TextBlock T(string s, double size = 14, Brush c = null, bool bold = false) => new()
+    { Text = s, FontSize = size, Foreground = c ?? Ink, FontWeight = bold ? FontWeights.Bold : FontWeights.Normal, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 3, 0, 3) };
+    static StackPanel Col(params UIElement[] kids) { var p = new StackPanel(); foreach (var k in kids) p.Children.Add(k); return p; }
+    static Grid Cols(string widths, params UIElement[] kids)
     {
-        Text = s, FontSize = size, Foreground = color ?? Brushes.White, TextWrapping = TextWrapping.Wrap,
-        TextAlignment = TextAlignment.Center, Margin = new Thickness(6)
-    };
+        var g = new Grid(); var w = widths.Split(',');
+        for (int i = 0; i < w.Length; i++)
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = (GridLength)new GridLengthConverter().ConvertFromString(w[i]) });
+        for (int i = 0; i < kids.Length; i++) { Grid.SetColumn(kids[i], i); g.Children.Add(kids[i]); }
+        return g;
+    }
+    static Border Card(UIElement child, Brush bg = null, double pad = 22) => new()
+    { Child = child, Background = bg ?? Panel, BorderBrush = Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(18), Padding = new Thickness(pad), Margin = new Thickness(8) };
 
-    Button Btn(string s, Action a)
+    Button Btn(object content, Action a, Brush bg = null, Brush fg = null)
     {
-        var b = new Button { Content = s, FontSize = 18, Padding = new Thickness(22, 8, 22, 8), Margin = new Thickness(6) };
+        var b = new Button
+        {
+            Content = content, Background = bg ?? Item, Foreground = fg ?? Ink, BorderBrush = Line, FontWeight = FontWeights.SemiBold,
+            Padding = new Thickness(16, 9, 16, 9), Margin = new Thickness(4), Cursor = Cursors.Hand, VerticalAlignment = VerticalAlignment.Center,
+            Template = (ControlTemplate)XamlReader.Parse("<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'><Border Background='{TemplateBinding Background}' BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1' CornerRadius='12' Padding='{TemplateBinding Padding}'><ContentPresenter HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}' VerticalAlignment='Center'/></Border></ControlTemplate>")
+        };
         b.Click += (_, _) => { Sound.Play(data, (900, 700, .04)); a(); };
         return b;
     }
-
-    static StackPanel Row(params UIElement[] items)
+    UIElement Setting(string name, string note, params UIElement[] controls)
     {
-        var p = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center };
-        foreach (var i in items) p.Children.Add(i);
-        return p;
+        var right = new StackPanel { Orientation = Orientation.Horizontal };
+        foreach (var c in controls) right.Children.Add(c);
+        return new Border { BorderBrush = Line, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(0, 12, 0, 12), Child = Cols("*,Auto", Col(T(name, 15, null, true), T(note, 12, Muted)), right) };
     }
+    Button Switch(bool on, Action a) => Btn(on ? "  ● On" : "Off ●  ", () => { a(); Save(); Render(); }, on ? B("#3FAE6A") : Item);
 
-    void Show(params UIElement[] items)
+    // ---------- shell ----------
+    void Render()
     {
-        var p = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        foreach (var i in items) p.Children.Add(i);
-        page.Children.Clear();
-        page.Children.Add(p);
-    }
-
-    void Home()
-    {
-        steps = null;
-        var today = DateTime.Today;
-        var days = new ComboBox { FontSize = 16, Width = 180, Margin = new Thickness(6) };
-        foreach (var d in Plan.Week.Keys) days.Items.Add(d);
-        bool rest = !Plan.Week.ContainsKey(today.DayOfWeek);
-        days.SelectedItem = rest ? DayOfWeek.Monday : today.DayOfWeek;
-
-        var month = new UniformGrid { Columns = 7, Width = 420 };
-        for (int i = 1; i <= DateTime.DaysInMonth(today.Year, today.Month); i++)
+        shell.Children.Clear();
+        var side = Col(T("PROJECT 365", 20, null, true), T("BODYWEIGHT TRAINING", 11, Muted));
+        side.Margin = new Thickness(14, 24, 14, 14);
+        foreach (var (name, icon) in new[] { ("Calendar", "▦"), ("Progress", "↗"), ("Settings", "⚙") })
         {
-            var date = new DateTime(today.Year, today.Month, i);
-            bool done = data.History.Any(h => h.When.Date == date);
-            month.Children.Add(Text(done ? $"{i} ✓" : $"{i}", 15, done ? Accent : date == today ? Brushes.White : Brushes.Gray));
+            var b = Btn($"{icon}    {name}", () => { view = name; Render(); }, view == name ? B("#16291F") : Clear, view == name ? Ink : Muted);
+            b.HorizontalContentAlignment = HorizontalAlignment.Left; b.Margin = new Thickness(0, 10, 0, 0); b.Padding = new Thickness(16);
+            side.Children.Add(b);
         }
-        int monthCount = data.History.Count(h => h.When.Year == today.Year && h.When.Month == today.Month);
-        var recent = string.Join("\n", data.History.OrderByDescending(h => h.When).Take(3).Select(h => $"{h.When:dd MMM HH:mm}  {h.Workout}"));
+        side.Children.Add(Card(Col(T("THE 365-DAY COMMITMENT", 12, null, true), T("Calves. Legs. Forearms. Arms. Abs. Chest. Consistent work, measured honestly.", 12, Muted), T("WINDOWS DESKTOP · V1.1.0", 10, Muted)), pad: 14));
+        shell.Children.Add(new Border { Child = side, BorderBrush = Line, BorderThickness = new Thickness(0, 0, 1, 0) });
 
-        var volume = new Slider { Minimum = 0, Maximum = 1, Value = data.Volume, Width = 140, VerticalAlignment = VerticalAlignment.Center };
+        var (head, eyebrow, hero, sub) = view switch
+        {
+            "Progress" => ("Your Training Progress", "PROOF OF CONSISTENCY", "Your progress,\nmade visible.", "Track completed sessions and monthly measurements throughout 2027."),
+            "Settings" => ("Settings & Backup", "MAKE IT WORK FOR YOU", "Simple controls.\nNo distractions.", "Adjust the session defaults and protect your training history with a local backup."),
+            _ => ("2027 Training Calendar", "365 DAYS · ONE YEAR", "Build strength.\nKeep the evidence.", "Choose a day to see the movement list and launch its automatic timer.")
+        };
+        var page = Col(T("YOUR TRAINING SYSTEM", 12, Green, true), T(head, 22, null, true), T(eyebrow, 12, Green, true), T(hero, 38, null, true), T(sub, 15, Muted),
+            view == "Progress" ? ProgressView() : view == "Settings" ? SettingsView() : CalendarView());
+        page.Width = 1300; page.Margin = new Thickness(36, 24, 36, 24);
+        var scroll = new ScrollViewer { HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Content = new Viewbox { Child = page, VerticalAlignment = VerticalAlignment.Top } };
+        Grid.SetColumn(scroll, 1); shell.Children.Add(scroll);
+        if (!data.ReducedMotion) scroll.BeginAnimation(OpacityProperty, new DoubleAnimation(0.3, 1, TimeSpan.FromMilliseconds(180)));
+    }
+
+    UIElement CalendarView()
+    {
+        var done = Done();
+        var days = new UniformGrid { Columns = 7 };
+        foreach (var d in new[] { "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN" }) days.Children.Add(T(d, 11, Muted, true));
+        for (int i = 0; i < ((int)month.DayOfWeek + 6) % 7; i++) days.Children.Add(new Border());
+        for (int i = 0; i < DateTime.DaysInMonth(month.Year, month.Month); i++)
+        {
+            var d = month.AddDays(i);
+            var cell = Col(T($"{d.Day}{(done.Contains(d) ? "   ✓" : "")}", 15, done.Contains(d) ? Green : Ink, true),
+                T("● " + (Training(d) ? d.ToString("ddd").ToUpper() : "REST"), 10, done.Contains(d) ? Green : Training(d) ? Blue : Muted));
+            var b = Btn(cell, () => { selected = d; Render(); }, d == selected ? B("#0F2A33") : Item);
+            if (d == selected) b.BorderBrush = Green;
+            b.Height = 76; b.HorizontalContentAlignment = HorizontalAlignment.Left;
+            days.Children.Add(b);
+        }
+        var nav = Cols("*,Auto,Auto,Auto", T("2027 Calendar", 17, null, true),
+            Btn("‹", () => { if (month.Month > 1) month = month.AddMonths(-1); Render(); }),
+            T(month.ToString("MMMM yyyy"), 16, null, true),
+            Btn("›", () => { if (month.Month < 12) month = month.AddMonths(1); Render(); }));
+
+        var detail = Col(T("DAILY TRAINING", 12, Green, true), T(selected.ToString("dddd, MMMM d, yyyy"), 24, null, true));
+        if (!Training(selected)) detail.Children.Add(T("Recovery day. Rest is part of the plan.", 15, Muted));
+        else
+        {
+            detail.Children.Add(T(Plan.Focus(selected.DayOfWeek), 12, Blue, true));
+            foreach (var x in Plan.Week[selected.DayOfWeek])
+                detail.Children.Add(Card(Cols("*,Auto", Col(T(x.Name, 13, null, true), T(x.Type, 11, Muted)), T(Time(x.Seconds), 12, null, true)), Item, 9));
+            detail.Children.Add(T("Timed routine: 2:30 warm-up, automatic exercise blocks, and a 2:00 cooldown.", 12, Muted));
+            var start = Btn(done.Contains(selected) ? "Start again" : "Start workout", Start, Green, Bg);
+            start.HorizontalAlignment = HorizontalAlignment.Left;
+            detail.Children.Add(start);
+        }
+        var count = T($"{done.Count} / {Year().Count(Training)} training sessions completed", 20, Green, true);
+        return Col(count, Cols("4*,3*", Card(Col(nav, days, T("● Training day   ● Recovery   ✓ Completed", 12, Muted))), Card(detail)));
+    }
+
+    UIElement ProgressView()
+    {
+        var done = Done();
+        int streak = 0;
+        if (done.Count > 0)
+            for (var d = done.Max(); d.Year == 2027; d = d.AddDays(-1))
+            {
+                if (!Training(d)) continue;
+                if (!done.Contains(d)) break;
+                streak++;
+            }
+        Border Stat(string n, string v, string note) => Card(Col(T(n, 12, Muted, true), T(v, 30, null, true), T(note, 11, Muted)));
+        var stats = Cols("*,*,*",
+            Stat("WORKOUTS COMPLETED", $"{data.History.Count}", $"{done.Count * 100 / Year().Count(Training)}% of the 2027 schedule"),
+            Stat("TOTAL TRAINING TIME", $"{data.History.Sum(h => h.Seconds) / 60} min", "time in completed sessions"),
+            Stat("CURRENT STREAK", $"{streak}", "completed training days in a row"));
+
+        var months = Col(T("Monthly consistency", 16, null, true));
+        for (int m = 1; m <= 12; m++)
+        {
+            int all = Year().Count(d => d.Month == m && Training(d)), got = done.Count(d => d.Month == m);
+            months.Children.Add(Cols("50,*,60", T(new DateTime(2027, m, 1).ToString("MMM"), 12, Muted),
+                new ProgressBar { Maximum = all, Value = got, Height = 9, Foreground = Green, Background = Item, BorderThickness = new Thickness(0) }, T($"  {got}/{all}", 12, null, true)));
+        }
+        var table = Col(T("Training by movement", 16, null, true), Cols("*,100,100", T("EXERCISE", 11, Muted), T("TOTAL TIME", 11, Muted), T("LAST TRAINED", 11, Muted)));
+        var lengths = Plan.Week.Values.SelectMany(a => a).DistinctBy(x => x.Name).ToDictionary(x => x.Name, x => x.Seconds);
+        foreach (var g in data.History.SelectMany(h => (h.Moves ?? new()).Select(n => (n, day: DayOf(h)))).GroupBy(p => p.n))
+            table.Children.Add(Cols("*,100,100", T(g.Key, 12), T($"{Math.Round(g.Count() * lengths.GetValueOrDefault(g.Key) / 60.0, MidpointRounding.AwayFromZero)} min", 12), T(g.Max(p => p.day).ToString("MMM d"), 12)));
+
+        var key = measure.ToString("yyyy-MM");
+        data.Measurements.TryGetValue(key, out var saved);
+        var boxes = new List<TextBox>();
+        var fields = new UniformGrid { Columns = 3 };
+        for (int i = 0; i < Fields.Length; i++)
+        {
+            var box = new TextBox { Text = saved?[i] ?? "", Background = Bg, Foreground = Ink, CaretBrush = Ink, BorderBrush = Line, Padding = new Thickness(12, 9, 12, 9) };
+            boxes.Add(box);
+            var f = Col(T(Fields[i], 11, Muted, true), box); f.Margin = new Thickness(5);
+            fields.Children.Add(f);
+        }
+        var pick = Cols("Auto,160,Auto,*", Btn("‹", () => { if (measure.Month > 1) measure = measure.AddMonths(-1); Render(); }),
+            T("   " + measure.ToString("MMMM yyyy"), 15), Btn("›", () => { if (measure.Month < 12) measure = measure.AddMonths(1); Render(); }));
+        var buttons = Cols("*,Auto,Auto", T(data.Measurements.Count == 0 ? "No monthly measurements saved yet." : "Saved months: " + string.Join(", ", data.Measurements.Keys.OrderBy(k => k)), 12, Muted),
+            Btn("Clear fields", () => boxes.ForEach(b => b.Clear())),
+            Btn("Save measurements", () => { data.Measurements[key] = boxes.Select(b => b.Text.Trim()).ToArray(); Save(); Render(); }, Green, Bg));
+        return Col(stats, Cols("*,*", Card(months), Card(table)), Card(Col(T("Monthly measurements", 16, null, true), pick, fields, buttons)));
+    }
+
+    UIElement SettingsView()
+    {
+        var volume = new Slider { Minimum = 0, Maximum = 1, Value = data.Volume, Width = 110, VerticalAlignment = VerticalAlignment.Center };
         volume.ValueChanged += (_, e) => { data.Volume = e.NewValue; Save(); };
-        var mute = new CheckBox { Content = "Mute", IsChecked = data.Mute, Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10) };
-        mute.Click += (_, _) => { data.Mute = mute.IsChecked == true; Save(); };
-
-        Show(Text("PROJECT 365", 44, Accent),
-            Text(rest ? "Today is a recovery day." : "Today's workout is ready.", 18),
-            Row(days, Btn("Start Workout", () => Start((DayOfWeek)days.SelectedItem))),
-            Text($"{today:MMMM yyyy}: {monthCount} workouts    All time: {data.History.Count} workouts, {data.History.Sum(h => h.Seconds) / 60} minutes", 16),
-            month, Text(recent, 14, Brushes.Gray),
-            Row(Text("Volume", 14), volume, mute, Btn("Back up", Backup), Btn("Restore", Restore), Btn("Fullscreen (F11)", Toggle)));
+        var prefs = Col(T("Workout preferences", 17, null, true),
+            Setting("Timed routine", "Each movement advances automatically.", T("AUTOMATIC", 12, Muted)),
+            Setting("Sound effects", "Countdowns, starts, transitions and completion.", volume, Btn("Test sound", () => Sound.Play(data, (523, 523, .15), (784, 784, .4))), Switch(!data.Mute, () => data.Mute = !data.Mute)),
+            Setting("Reduced motion", "Use fewer interface animations.", Switch(data.ReducedMotion, () => data.ReducedMotion = !data.ReducedMotion)),
+            Setting("Fullscreen", "F11, Alt+Enter or Ctrl+Shift+F.", Btn("Toggle", Toggle)));
+        var backup = Col(T("Data & backup", 17, null, true),
+            Setting("Export full backup", "Workouts and measurements.", Btn("Export JSON", () => Export("json", JsonSerializer.Serialize(data)))),
+            Setting("Export workout log", "A CSV file you can open in Excel.", Btn("Export CSV", () => Export("csv", "Day,Finished,Workout,Minutes\n" + string.Join("\n", data.History.Select(h => $"{DayOf(h):yyyy-MM-dd},{h.When:yyyy-MM-dd HH:mm},{h.Workout},{h.Seconds / 60}"))))),
+            Setting("Restore backup", "Adds a previous backup to your records.", Btn("Choose file", Restore)),
+            Setting("Reset all records", "Keeps a safety copy first.", Btn("Reset", () =>
+            {
+                if (!Ask("Clear all workouts and measurements?")) return;
+                Directory.CreateDirectory(Dir);
+                File.WriteAllText(FilePath + $".before-reset-{DateTime.Now:yyyyMMddHHmmss}", JsonSerializer.Serialize(data));
+                data.History.Clear(); data.Measurements.Clear(); Save(); Render();
+            }, B("#2A1420"), B("#FF9AA8"))));
+        return Col(Cols("*,*", Card(prefs), Card(backup)), Card(Col(T("Your 2027 training rules", 16, null, true),
+            T("• Five training days and two recovery days each week.\n• No gym equipment required.\n• Every exercise has a fixed time.\n• Sessions stay below 30 minutes.\n• Use controlled, pain-free movement.", 12, Muted))));
     }
 
-    void Start(DayOfWeek d)
+    void Export(string ext, string text)
     {
-        steps = Plan.Build(d);
-        workout = d + " workout";
-        kind = Text("", 20, Accent); title = Text("", 40); how = Text("", 20, Brushes.LightGray);
-        clock = Text("", 130); next = Text("", 18); total = Text("", 16, Brushes.Gray);
-        bar = new ProgressBar { Height = 10, Maximum = steps.Sum(s => s.Seconds), Foreground = Accent, Margin = new Thickness(40, 12, 40, 4) };
-        Button pause = null;
-        pause = Btn("Pause", () =>
-        {
-            if (timer.IsEnabled) { timer.Stop(); watch.Stop(); pause.Content = "Resume"; }
-            else { timer.Start(); watch.Start(); pause.Content = "Pause"; }
-        });
-        Show(kind, title, how, clock, next, bar, total, Row(pause, Btn("End workout", () =>
-        {
-            if (MessageBox.Show("End without saving?", Title, MessageBoxButton.YesNo) != MessageBoxResult.Yes) return;
-            Stop(); Home();
-        })));
-        SetThreadExecutionState(0x80000003);
-        index = 0;
-        Enter();
-        timer.Start();
+        var f = new SaveFileDialog { Filter = $"{ext}|*.{ext}", FileName = $"project365-{DateTime.Today:yyyy-MM-dd}.{ext}" };
+        if (f.ShowDialog() == true) File.WriteAllText(f.FileName, text);
     }
-
-    void Enter()
-    {
-        var s = steps[index];
-        lastSecond = -1; halfway = false;
-        kind.Text = s.Type.ToUpper(); title.Text = s.Name; how.Text = s.How;
-        var coming = steps.Skip(index + 1).FirstOrDefault(x => x.Type != "Rest");
-        next.Text = "Next: " + (coming?.Name ?? "Finish") + $"    Allocated: {Time(s.Seconds)}";
-        watch.Restart();
-        if (s.Type == "Rest") Sound.Play(data, (660, 660, .15), (880, 880, .25), (300, 900, .35));
-        else Sound.Play(data, (523, 523, .12), (784, 784, .35));
-        Tick();
-    }
-
-    void Tick()
-    {
-        var s = steps[index];
-        double elapsed = watch.Elapsed.TotalSeconds;
-        if (elapsed >= s.Seconds)
-        {
-            if (++index < steps.Count) Enter(); else Finish();
-            return;
-        }
-        int left = (int)Math.Ceiling(s.Seconds - elapsed);
-        clock.Text = Time(left);
-        double done = steps.Take(index).Sum(x => x.Seconds) + elapsed;
-        bar.Value = done;
-        total.Text = $"Session remaining: {Time((int)Math.Ceiling(bar.Maximum - done))}";
-        if (left != lastSecond && left <= 3) Sound.Play(data, (420, 300, .08));
-        lastSecond = left;
-        if (!halfway && s.Type != "Rest" && elapsed >= s.Seconds / 2.0)
-        {
-            halfway = true;
-            Sound.Play(data, (1175, 1175, .3));
-        }
-    }
-
-    void Stop()
-    {
-        timer.Stop(); watch.Reset(); steps = null;
-        SetThreadExecutionState(0x80000000);
-    }
-
-    void Finish()
-    {
-        data.History.Add(new Entry(DateTime.Now, workout, steps.Sum(s => s.Seconds)));
-        Stop(); Save();
-        Sound.Play(data, (523, 523, .15), (659, 659, .15), (784, 784, .15), (1047, 1047, .6));
-        Show(Text("Workout complete", 44, Accent), Text("Saved to your history.", 20), Row(Btn("Done", Home)));
-    }
-
-    static string Time(int s) => $"{s / 60}:{s % 60:00}";
-
-    void Backup()
-    {
-        var f = new SaveFileDialog { Filter = "Backup|*.json", FileName = $"project365-{DateTime.Today:yyyy-MM-dd}.json" };
-        if (f.ShowDialog() == true) File.WriteAllText(f.FileName, JsonSerializer.Serialize(data));
-    }
-
     void Restore()
     {
         var f = new OpenFileDialog { Filter = "Backup|*.json" };
@@ -305,40 +363,85 @@ public class MainWindow : Window
         try
         {
             var old = JsonSerializer.Deserialize<Data>(File.ReadAllText(f.FileName));
-            data.History = data.History.Union(old.History).ToList();
-            Save(); Home();
+            data.History = data.History.Concat(old.History).DistinctBy(h => h.When).ToList();
+            foreach (var m in old.Measurements) data.Measurements.TryAdd(m.Key, m.Value);
+            Save(); Render();
         }
         catch { MessageBox.Show("That file is not a valid backup."); }
     }
 
+    // ---------- workout ----------
+    void Start()
+    {
+        steps = Plan.Build(selected.DayOfWeek);
+        TextBlock C(double size, Brush c, bool bold = true) { var t = T("", size, c, bold); t.TextAlignment = TextAlignment.Center; return t; }
+        left_ = C(13, Green); kind = C(13, Muted); title = C(36, Ink); how = C(14, Muted, false); clock = C(120, Ink); block = C(14, Green); next = C(15, Ink);
+        bar = new ProgressBar { Height = 6, Maximum = steps.Sum(s => s.Seconds), Foreground = Green, Background = Item, BorderThickness = new Thickness(0), Margin = new Thickness(0, 8, 0, 12) };
+        var card = Card(Col(T(selected.ToString("dddd, MMMM d, yyyy").ToUpper(), 12, Green, true), left_, bar, kind, title, how, clock, block, Card(next, Item, 12),
+            C(11, Muted)), Panel, 26);
+        ((TextBlock)((StackPanel)card.Child).Children[9]).Text = "Advances and saves automatically.  Space: pause  ·  Esc: end";
+        card.Width = 760; card.VerticalAlignment = VerticalAlignment.Center;
+        overlay = new Grid { Background = B("#E6040914") };
+        overlay.Children.Add(new Viewbox { Child = card, StretchDirection = StretchDirection.DownOnly, Margin = new Thickness(16) });
+        shell.Effect = new BlurEffect { Radius = 14 }; shell.IsEnabled = false;
+        root.Children.Add(overlay);
+        SetThreadExecutionState(0x80000003);
+        index = 0; Enter(); timer.Start();
+    }
+    void Enter()
+    {
+        var s = steps[index];
+        lastSecond = -1; halfway = false;
+        kind.Text = s.Type.ToUpper(); title.Text = s.Name; how.Text = s.How; block.Text = "TIMED BLOCK " + Time(s.Seconds);
+        next.Text = "UP NEXT\n" + (steps.Skip(index + 1).FirstOrDefault(x => x.Type != "Rest")?.Name ?? "Finish");
+        watch.Restart();
+        if (s.Type == "Rest") Sound.Play(data, (660, 660, .15), (880, 880, .25), (300, 900, .35));
+        else Sound.Play(data, (523, 523, .12), (784, 784, .35));
+        Tick();
+    }
+    void Tick()
+    {
+        var s = steps[index];
+        double elapsed = watch.Elapsed.TotalSeconds;
+        if (elapsed >= s.Seconds) { if (++index < steps.Count) Enter(); else Finish(); return; }
+        int left = (int)Math.Ceiling(s.Seconds - elapsed);
+        clock.Text = Time(left);
+        double done = steps.Take(index).Sum(x => x.Seconds) + elapsed;
+        bar.Value = done;
+        left_.Text = "TIME LEFT " + Time((int)Math.Ceiling(bar.Maximum - done));
+        if (left != lastSecond && left <= 3) Sound.Play(data, (420, 300, .08));
+        lastSecond = left;
+        if (!halfway && s.Type != "Rest" && elapsed >= s.Seconds / 2.0) { halfway = true; Sound.Play(data, (1175, 1175, .3)); }
+    }
+    void Stop()
+    {
+        timer.Stop(); watch.Reset(); steps = null;
+        root.Children.Remove(overlay); shell.Effect = null; shell.IsEnabled = true;
+        SetThreadExecutionState(0x80000000);
+    }
+    void Finish()
+    {
+        data.History.Add(new Entry { When = DateTime.Now, Day = selected, Workout = selected.DayOfWeek + " workout", Seconds = steps.Sum(s => s.Seconds), Moves = Plan.Week[selected.DayOfWeek].Select(x => x.Name).ToList() });
+        Stop(); Save(); Render();
+        Sound.Play(data, (523, 523, .15), (659, 659, .15), (784, 784, .15), (1047, 1047, .6));
+        MessageBox.Show("Workout complete. Saved to your history.", Title);
+    }
+    static string Time(int s) => $"{s / 60:00}:{s % 60:00}";
+
     void Toggle()
     {
         full = !full;
-        if (full)
-        {
-            oldState = WindowState;
-            WindowState = WindowState.Normal;
-            WindowStyle = WindowStyle.None;
-            ResizeMode = ResizeMode.NoResize;
-            WindowState = WindowState.Maximized;
-        }
-        else
-        {
-            WindowStyle = WindowStyle.SingleBorderWindow;
-            ResizeMode = ResizeMode.CanResize;
-            WindowState = oldState;
-        }
+        if (full) { oldState = WindowState; WindowState = WindowState.Normal; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; WindowState = WindowState.Maximized; }
+        else { WindowStyle = WindowStyle.SingleBorderWindow; ResizeMode = ResizeMode.CanResize; WindowState = oldState; }
     }
-
-    void Keys_(object sender, KeyEventArgs e)
+    void OnKey(object sender, KeyEventArgs e)
     {
-        bool alt = e.Key == Key.System && e.SystemKey == Key.Enter;
-        bool ctrl = e.Key == Key.F && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift);
-        if (e.Key == Key.F11 || (e.Key == Key.System && e.SystemKey == Key.F11) || alt || ctrl)
-        {
-            Toggle();
-            e.Handled = true;
-        }
+        var k = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (k == Key.F11 || (e.Key == Key.System && k == Key.Enter) || (k == Key.F && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))) Toggle();
+        else if (steps != null && k == Key.Space) { if (timer.IsEnabled) { timer.Stop(); watch.Stop(); kind.Text = "PAUSED"; } else { watch.Start(); timer.Start(); kind.Text = steps[index].Type.ToUpper(); } }
+        else if (steps != null && k == Key.Escape) { if (Ask("End without saving?")) Stop(); }
+        else return;
+        e.Handled = true;
     }
 }
 
